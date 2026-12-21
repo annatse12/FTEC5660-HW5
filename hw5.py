@@ -60,6 +60,72 @@ Give amounts in the units of the table (no $ or commas) and percentages as a
 number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
 
 
+# ---------------------------------------------------------------------------
+# Helpers for improve()
+# ---------------------------------------------------------------------------
+
+KEEP_MARGIN = 1.5   
+
+OPTIMIZER_SYSTEM = (
+    "You are a senior methodology expert at an equity research desk. "
+    "The desk has an unwritten house style: for each kind of question it "
+    "always uses one particular reading (e.g. change as a percentage vs. "
+    "an amount; growth as total vs. average per year). Infer that style "
+    "from the analyst's mistakes and rewrite the analyst's instructions."
+)
+
+
+def question_kind(q: str) -> str:
+    q = q.lower()
+    if "change in" in q:     return "change"
+    if "growth in" in q:     return "growth"
+    if "as a share of" in q: return "share"
+    if "by how much" in q:   return "by how much"
+    if "average" in q:       return "average"
+    if "ratio of" in q:      return "ratio"
+    return "other"
+
+
+def pick_mistakes(rows, per_kind=2, max_total=12):
+    """按題型分組挑錯誤，每類最多 per_kind 條，總數不超過 max_total。"""
+    groups = {}
+    for r in rows:
+        if r["correct"] == 0:
+            groups.setdefault(question_kind(r["question"]), []).append(r)
+    picked = [items[0] for items in groups.values() if items]
+    i = 1
+    while len(picked) < max_total and i < per_kind:
+        for items in groups.values():
+            if len(items) > i and len(picked) < max_total:
+                picked.append(items[i])
+        i += 1
+    return picked
+
+
+def build_optimizer_prompt(best, mistakes):
+    text = "\n\n".join(mistake_text(r) for r in mistakes)
+    return f"""CURRENT ANALYST INSTRUCTIONS:
+{best}
+
+The analyst answered the questions below WRONG. Each block shows the
+report, the question, the analyst's answer and the desk's correct answer.
+
+{text}
+
+Write NEW instructions that fix these mistakes. Rules:
+1. Infer the desk's house style from MULTIPLE mistakes, not from one.
+2. Write rules for KINDS of questions (change, growth, share, by how much,
+   average, ratio), not rules about one company or one number.
+3. For each kind, state the formula explicitly, e.g.
+   "change in X from Y1 to Y2 means (Y2 - Y1) / Y1 * 100".
+4. Do NOT add any rounding rule. The analyst must keep full precision.
+5. Keep any part of the current instructions that is still correct.
+6. Reply with the new instructions as plain text only, no JSON, no markdown.
+
+NEW INSTRUCTIONS:
+"""
+
+
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
     """Answer ONE question with the given instructions; return a number.
 
@@ -96,9 +162,50 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
     history: one dictionary per round, e.g.
         {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
     """
-    ### YOUR CODE HERE
     history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+
+    best = INITIAL_INSTRUCTIONS
+    best_check, _ = score(llm, best, check)
+    history.append({
+        "round": 0,
+        "check_score": round(best_check, 2),
+        "kept": True,
+        "instructions": best,
+    })
+
+    for rnd in range(1, max_rounds + 1):
+        _, rows = score(llm, best, learn)
+        wrong = [r for r in rows if r["correct"] == 0]
+        if not wrong:
+            break
+
+        mistakes = pick_mistakes(wrong, per_kind=2, max_total=12)
+        new = ask(llm_creative, OPTIMIZER_SYSTEM,
+                  build_optimizer_prompt(best, mistakes)).strip()
+        if not new:
+            history.append({
+                "round": rnd,
+                "check_score": None,
+                "kept": False,
+                "instructions": "",
+                "note": "optimizer returned empty",
+            })
+            break
+
+        new_check, _ = score(llm, new, check)
+        kept = new_check >= best_check + KEEP_MARGIN
+        if kept:
+            best, best_check = new, new_check
+
+        history.append({
+            "round": rnd,
+            "check_score": round(new_check, 2),
+            "kept": kept,
+            "instructions": new,
+        })
+
+    return best, history    
+
 
 
 # Everything below is provided. No edits are needed.

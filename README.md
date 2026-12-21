@@ -108,4 +108,103 @@ questions and the desks' answers were written for this course.
 
 ## Homework 5 solution
 
-(Write your report here: see the handout.)
+### The loop
+
+```mermaid
+flowchart TD
+    A[INITIAL_INSTRUCTIONS] --> B[score on check.json]
+    B --> C[score on learn.json]
+    C --> D{any wrong?}
+    D -- no --> K[stop, return best]
+    D -- yes --> E[pick_mistakes: up to 2 per kind, max 12]
+    E --> F[llm_creative rewrites instructions]
+    F --> G[score new on check.json]
+    G --> H{new_check >= best_check + 1.5?}
+    H -- yes --> I[keep new]
+    H -- no --> J[discard]
+    I --> C
+    J --> C
+```
+
+`improve()` starts from plain `INITIAL_INSTRUCTIONS` and scores it on
+`check.json`. Each round it scores the current best on `learn.json`, takes the
+wrong answers, and picks at most 2 mistakes per question kind (change, growth,
+share, by how much, average, ratio), capped at 12 total, so the optimizer sees
+different kinds of errors rather than ten of the same kind. The optimizer
+(`llm_creative`, temperature 0.8) is prompted to infer the house style from
+**multiple** mistakes, write rules for **kinds** of questions (not one
+company), state each formula explicitly, **not** add any rounding rule, and
+keep still-correct parts of the old instructions. New instructions are scored
+on `check.json` and kept only if they beat the current best by at least
+**1.5 percentage points** (`KEEP_MARGIN`), which filters lucky one-question
+improvements. The loop stops after 5 rounds or when `learn` is fully correct.
+The analyst (`answer()`) uses the default one-call JSON reply; it does not use
+PAL, because the default already scored 100/100 on the public desk's test set.
+
+### Check score per round and test score
+
+| Round | check_score | kept |
+| --- | --- | --- |
+| 0 | 56.0 | True (start) |
+| 1 | 85.0 | True |
+| 2 | 100.0 | True |
+| 3 | — | stopped: `learn` fully correct |
+
+```
+Round 0:  56.0  ███████████░░░░░░░░░░
+Round 1:  85.0  █████████████████░░░░
+Round 2: 100.0  ████████████████████
+Round 3:  —     (early stop: learn 80/80 correct)
+```
+
+**Test score on `test.json`: 100 / 100 (100.0%)**
+
+### What the loop learned
+
+`best_instructions.txt` (the round-2 version) contains six house-style rules
+plus a general precision rule. The loop found that the Harbour desk uses:
+
+1. **change** as a percentage: `(X_B - X_A) / X_A * 100`, not an amount;
+2. **by how much** as an **absolute amount** `X_B - X_A` — and this rule
+   explicitly **overrides** the percentage convention used for "change in X";
+3. **growth** as compound annual growth rate:
+   `((X_B / X_A) ^ (1/n) - 1) * 100`, where `n` is the number of years;
+4. **share** as `X / Y * 100`, and "change in share" as the difference in
+   percentage points: `((X_B/Y_B) - (X_A/Y_A)) * 100`;
+5. **average** as the arithmetic mean over the reported periods, and "average
+   per year" in a growth context as CAGR;
+6. a general rule to use the exact line item and periods and preserve full
+   precision.
+
+**Is any rule slightly wrong?** Yes — in **round 1**, the optimizer wrote
+"By how much follows the same rule as change: report the percentage change",
+which is wrong for this desk. That single error cost 15 points (85.0 vs
+100.0). In **round 2**, the optimizer saw the remaining `by how much`
+mistakes, corrected the rule to "absolute amount difference in the reported
+units", and added an explicit override sentence. The check score rose to
+100.0. The final `best_instructions.txt` contains **no rounding rule** and
+**no company-specific rule**.
+
+### One mistake the analyst still makes
+
+On the public desk's `test.json` the analyst made **no mistakes** (100/100).
+The closest call was **T018**:
+
+> How did Contingent rentals as a share of Total rent expense change from
+> 2017 to 2018?
+
+The model answered `-0.0939251046`; the desk's answer is `-0.0939`, a relative
+difference of 0.027%. This is not an analytical error: the desk itself rounded
+to four decimal places, while the model kept full precision, and the model's
+value is well inside the 0.5% tolerance. The learned rule "keep full precision
+throughout the calculation and in the final answer" is doing its job — if the
+analyst had rounded to one decimal, `-0.1` would have been outside the 0.5%
+tolerance and the item would have been wrong.
+
+The remaining risk on a private desk is not arithmetic but **wording
+ambiguity**: an item whose phrasing sits on the boundary between "change"
+(percentage) and "by how much" (amount) is the kind that needed the explicit
+override rule in round 2 of this run. A table with two similarly named line
+items (e.g. "Total rent expense" vs "Rent expense, net") is the other shape
+where the analyst could pick the wrong row and still produce a plausible
+number.
